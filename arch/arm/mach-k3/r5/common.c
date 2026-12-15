@@ -56,9 +56,16 @@ static const char *image_os_match[IMAGE_AMT] = {
 
 static struct image_info fit_image_info[IMAGE_AMT];
 
-__weak int board_is_resuming(void)
+struct lpm_addr_info mem_addr_lpm;
+
+__weak void lpm_process(void)
 {
-	return 0;
+	return;
+}
+
+__weak int extract_lpm_region(void)
+{
+	return -EINVAL;
 }
 
 void init_env(void)
@@ -225,43 +232,21 @@ __weak int k3_mem_map_init(void)
 	return 0;
 }
 
-static void resume_rproc(void)
-{
-	struct power_domain rproc_pwrdmn;
-	unsigned long gtc_rate;
-	struct udevice *dev;
-	struct clk gtc_clk;
-	void *gtc_base;
-	int ret;
+void save_certificate(void) {
 
-	ret = uclass_get_device_by_seq(UCLASS_REMOTEPROC, 1, &dev);
-	if (ret)
-		panic("Unknown remote processor 1 (%d)\n", ret);
+	if(!fit_image_info[IMAGE_ID_ATF].image_start || !fit_image_info[IMAGE_ID_OPTEE].image_start || !fit_image_info[IMAGE_ID_DM_FW].image_start) {
+		pr_err("Invalid images to save\n");
+		return;
+	}
 
-	ret = power_domain_get_by_index(dev, &rproc_pwrdmn, 1);
-	if (ret)
-		panic("power_domain_get_rproc() failed: %d\n", ret);
-
-	ret = clk_get_by_index(dev, 0, &gtc_clk);
-	if (ret)
-		panic("clk_get failed: %d\n", ret);
-
-	gtc_base = dev_read_addr_ptr(dev);
-	if (!gtc_base)
-		panic("Get GTC address failed\n");
-
-	gtc_rate = clk_get_rate(&gtc_clk);
-
-#define GTC_CNTCR_REG	0x0
-#define GTC_CNTFID0_REG	0x20
-#define GTC_CNTR_EN	0x3
-	/* TFA expect the Global Timebase Counter to be set-up */
-	writel((u32)gtc_rate, gtc_base + GTC_CNTFID0_REG);
-	writel(GTC_CNTR_EN, gtc_base + GTC_CNTCR_REG);
-
-	ret = power_domain_on(&rproc_pwrdmn);
-	if (ret)
-		panic("power_domain_on failed: %d\n", ret);
+	int ret = extract_lpm_region();
+	if(ret)
+		pr_err("Cannot find valid LPM address range..\n");
+	else {
+		memcpy(mem_addr_lpm.atf_cert_addr , (void *)fit_image_info[IMAGE_ID_ATF].image_start, fit_image_info[IMAGE_ID_ATF].image_len);
+		memcpy(mem_addr_lpm.optee_cert_addr, (void *)fit_image_info[IMAGE_ID_OPTEE].image_start, fit_image_info[IMAGE_ID_OPTEE].image_len);
+		memcpy(mem_addr_lpm.dm_save_addr, (void *)fit_image_info[IMAGE_ID_DM_FW].image_start, fit_image_info[IMAGE_ID_DM_FW].image_len);
+	}
 }
 
 void __noreturn jump_to_image_no_args(struct spl_image_info *spl_image)
@@ -273,46 +258,6 @@ void __noreturn jump_to_image_no_args(struct spl_image_info *spl_image)
 
 	/* Release all the exclusive devices held by SPL before starting ATF */
 	ti_sci->ops.dev_ops.release_exclusive_devices();
-
-	if (board_is_resuming()) {
-		loadaddr = fit_image_info[IMAGE_ID_DM_FW].image_start;
-		if (!valid_elf_image(loadaddr))
-			panic("%s: DM-Firmware image is not valid, it cannot be loaded\n",
-			      __func__);
-		loadaddr = extract_shdr(".ctx_buffer", loadaddr, &size);
-		if (!loadaddr)
-			panic("Extract addr failed, %x\n", loadaddr);
-
-		ret = ti_sci->ops.lpm_ops.lpm_save_addr(ti_sci, loadaddr, size);
-		if (ret)
-			panic("TIFS lpm save addr fail : %x\n", ret);
-
-		loadaddr = fit_image_info[IMAGE_ID_DM_FW].image_start;
-		loadaddr = load_elf_image_phdr(loadaddr);
-
-		/*
-		 * TIFS minimal context restore
-		 * This restores also the firewall
-		 */
-		ret = ti_sci->ops.lpm_ops.restore_context(ti_sci, 0);
-		if (ret)
-			panic("TIFS min_context_restore failed (%d)\n", ret);
-
-		/*
-		 * Restore TFA in msmc memory
-		 */
-		ret = ti_sci->ops.lpm_ops.decrypt_tfa(ti_sci,
-						      CONFIG_K3_ATF_LOAD_ADDR);
-		if (ret)
-			panic("%s: TIFS failed to decrytp TFA : %x\n", __func__, ret);
-
-		/* restore TFA resume vectore address in main core */
-		ret = ti_sci->ops.lpm_ops.core_resume(ti_sci);
-		if (ret)
-			panic("ATF failed to resume (%d)\n", ret);
-
-		goto start_arm64;
-	}
 
 	ret = rproc_init();
 	if (ret)
@@ -344,6 +289,7 @@ void __noreturn jump_to_image_no_args(struct spl_image_info *spl_image)
 	if (ret)
 		panic("%s: ATF failed to load on rproc (%d)\n", __func__, ret);
 
+	lpm_process();
 #if CONFIG_IS_ENABLED(FIT_IMAGE_POST_PROCESS)
 	/* Authenticate ATF */
 	void *image_addr = (void *)fit_image_info[IMAGE_ID_ATF].image_start;
@@ -380,14 +326,9 @@ void __noreturn jump_to_image_no_args(struct spl_image_info *spl_image)
 		loadaddr = fit_image_info[IMAGE_ID_DM_FW].image_start;
 		if (valid_elf_image(loadaddr)) {
 #if IS_ENABLED(CONFIG_SOC_K3_J721E) || IS_ENABLED(CONFIG_SOC_K3_J784S4)
-			loadaddr = extract_shdr(".ctx_buffer", loadaddr, &size);
-			if (!loadaddr) {
-				pr_warn("Extract addr failed : %x\n", loadaddr);
-			} else {
-				ret = ti_sci->ops.lpm_ops.lpm_save_addr(ti_sci, loadaddr, size);
-				if (ret)
-					pr_err("TIFS lpm save addr fail\n");
-			}
+			ret = ti_sci->ops.lpm_ops.lpm_save_addr(ti_sci, (u32)mem_addr_lpm.context_save_addr, mem_addr_lpm.size);
+			if (ret)
+				pr_err("TIFS lpm save addr fail\n");
 			loadaddr = fit_image_info[IMAGE_ID_DM_FW].image_start;
 #endif
 			loadaddr = load_elf_image_phdr(loadaddr);
@@ -400,14 +341,10 @@ start_arm64:
 	/* Add an extra newline to differentiate the ATF logs from SPL */
 	printf("Starting ATF on ARM64 core...\n\n");
 
-	if (!board_is_resuming()) {
-		ret = rproc_start(1);
-		if (ret)
-			panic("%s: ATF failed to start on rproc (%d)\n",
-			      __func__, ret);
-	} else {
-		resume_rproc();
-	}
+	ret = rproc_start(1);
+	if (ret)
+		panic("%s: ATF failed to start on rproc (%d)\n",
+		      __func__, ret);
 
 	if (shut_cpu) {
 		debug("Shutting down...\n");
@@ -421,6 +358,73 @@ start_arm64:
 	image_entry();
 }
 #endif
+
+u32 resume_to_dm_f(void)
+{
+	struct ti_sci_handle *ti_sci = get_ti_sci_handle();
+	u32 loadaddr = 0, save_addr = 0;
+	int ret = 0;
+
+	loadaddr = (u32)mem_addr_lpm.dm_save_addr;
+	if (!valid_elf_image(loadaddr))
+		panic("%s: DM-Firmware image is not valid, it cannot be loaded\n",
+		      __func__);
+	loadaddr = load_elf_image_phdr(loadaddr);
+	save_addr = (uintptr_t)mem_addr_lpm.context_save_addr;
+	ret = ti_sci->ops.lpm_ops.lpm_save_addr(ti_sci, save_addr, mem_addr_lpm.size);
+	if (ret)
+		panic("TIFS lpm save addr fail : %x\n", ret);
+	/*
+	 * TIFS minimal context restore
+	 * This restores also the firewall
+	*/
+	ret = ti_sci->ops.lpm_ops.restore_context(ti_sci, 0);
+	if (ret)
+		panic("TIFS min_context_restore failed (%d)\n", ret);
+	/*
+	 * Restore TFA in msmc memory
+	 */
+	ret = ti_sci->ops.lpm_ops.decrypt_tfa(ti_sci,
+					      CONFIG_K3_ATF_LOAD_ADDR);
+	if (ret)
+		panic("%s: TIFS failed to decrytp TFA : %x\n", __func__, ret);
+		/* restore TFA resume vectore address in main core */
+	ret = ti_sci->ops.lpm_ops.core_resume(ti_sci);
+	if (ret)
+		panic("ATF failed to resume (%d)\n", ret);
+
+	return loadaddr;
+}
+
+void resume_rproc_f(void)
+{
+	struct power_domain rproc_pwrdmn;
+	struct udevice *dev;
+	void *gtc_base;
+	int ret;
+
+	ret = uclass_get_device_by_seq(UCLASS_REMOTEPROC, 1, &dev);
+	if (ret)
+		panic("Unknown remote processor 1 (%d)\n", ret);
+
+	ret = power_domain_get_by_index(dev, &rproc_pwrdmn, 1);
+	if (ret)
+		panic("power_domain_get_rproc() failed: %d\n", ret);
+
+	gtc_base = dev_read_addr_ptr(dev);
+	if (!gtc_base)
+		panic("Get GTC address failed\n");
+
+#define GTC_CNTCR_REG	0x0
+#define GTC_CNTR_EN	0x3
+
+	/* GTC counter values have been restored by TIFS, so enable the counter */
+	writel(GTC_CNTR_EN, gtc_base + GTC_CNTCR_REG);
+
+	ret = power_domain_on(&rproc_pwrdmn);
+	if (ret)
+		panic("power_domain_on failed: %d\n", ret);
+}
 
 void disable_linefill_optimization(void)
 {
@@ -445,6 +449,30 @@ void disable_linefill_optimization(void)
 	asm("mcr p15, 0, %0, c1, c0, 1" : : "r" (actlr));
 }
 
+int configure_fwl_region(const struct fwl_config *fwl)
+{
+	struct ti_sci_handle *sci = get_ti_sci_handle();
+	struct ti_sci_fwl_ops *ops = &sci->ops.fwl_ops;
+	struct ti_sci_msg_fwl_region region = {
+		.fwl_id = fwl->data.fwl_id,
+		.region = fwl->data.region,
+		.n_permission_regs = fwl->n_permission_regs,
+		.control = fwl->control,
+		.permissions = { fwl->permissions[0],
+				 fwl->permissions[1],
+				 fwl->permissions[2] },
+		.start_address = fwl->start_address,
+		.end_address = fwl->end_address,
+	};
+	int ret;
+
+	/* Directly set the provided region configuration */
+	ret = ops->set_fwl_region(sci, &region);
+	if (ret)
+		pr_err("Could not configure firewall region\n");
+	return ret;
+}
+
 int remove_fwl_region(struct fwl_data *fwl)
 {
 	struct ti_sci_handle *sci = get_ti_sci_handle();
@@ -453,7 +481,7 @@ int remove_fwl_region(struct fwl_data *fwl)
 	int ret;
 
 	region.fwl_id = fwl->fwl_id;
-	region.region = fwl->regions;
+	region.region = fwl->region;
 	region.n_permission_regs = 3;
 
 	ops->get_fwl_region(sci, &region);
@@ -481,7 +509,7 @@ static void remove_fwl_regions(struct fwl_data fwl_data, size_t num_regions,
 	ti_sci = get_ti_sci_handle();
 	fwl_ops = &ti_sci->ops.fwl_ops;
 
-	for (j = 0; j < fwl_data.regions; j++) {
+	for (j = 0; j < fwl_data.region; j++) {
 		region.fwl_id = fwl_data.fwl_id;
 		region.region = j;
 		region.n_permission_regs = 3;
@@ -507,9 +535,9 @@ void remove_fwl_configs(struct fwl_data *fwl_data, size_t fwl_data_size)
 	size_t i;
 
 	for (i = 0; i < fwl_data_size; i++) {
-		remove_fwl_regions(fwl_data[i], fwl_data[i].regions,
+		remove_fwl_regions(fwl_data[i], fwl_data[i].region,
 				   K3_FIREWALL_REGION_FOREGROUND);
-		remove_fwl_regions(fwl_data[i], fwl_data[i].regions,
+		remove_fwl_regions(fwl_data[i], fwl_data[i].region,
 				   K3_FIREWALL_REGION_BACKGROUND);
 	}
 }

@@ -12,6 +12,7 @@
 #include <asm/armv7_mpu.h>
 #include <asm/arch/hardware.h>
 #include <linux/soc/ti/ti_sci_protocol.h>
+#include <soc/ti/k3-security.h>
 #include <dm.h>
 #include <dm/uclass-internal.h>
 #include <dm/pinctrl.h>
@@ -59,6 +60,39 @@
 #define RAT_ERRATA2437_OUT_ADDR_U		0x0000004d
 #define RAT_ERRATA2437_OUT_ADDR_L		0x21000000
 #define RAT_ERRATA2437_CTRL			0x80000010
+
+/*
+ * CLEC - Compute Cluster Event Controller
+ *
+ * ARM corepac input slots route incoming eventi signals from each ARM cluster
+ * to the output event bus, enabling cross-cluster SEV/WFE signaling.
+ */
+#define CLEC_BASE				0x78000000
+#define CLEC_MRR_OFFSET				0x1000
+#define CLEC_MRR_STRIDE				0x10000
+#define CLEC_MRR_REG(slot)			((CLEC_BASE) + (CLEC_MRR_OFFSET) + \
+						 (slot) * (CLEC_MRR_STRIDE))
+
+/* ARM corepac MRR input slot indices (0-based) */
+#define CLEC_ARM_COREPAC0_SLOT			512
+#define CLEC_ARM_COREPAC1_SLOT			513
+
+/* ARM corepac output event numbers for cross-cluster routing */
+#define CLEC_ARM_COREPAC0_EVT			192
+#define CLEC_ARM_COREPAC1_EVT			193
+
+/* MRR register bit fields */
+#define CLEC_MRR_ESE_ENABLE			BIT(30) /* Event Steer Enable */
+#define CLEC_MRR_IS_LVL				BIT(24) /* Level-sensitive input */
+#define CLEC_MRR_RTMAP_SHIFT			16      /* Routing map field */
+#define CLEC_MRR_RTMAP_SYSTEM			2       /* Route to ARM corepac */
+#define CLEC_MRR_EXT_EVTNUM_SHIFT		8       /* External event number */
+
+/* Build an MRR value that steers input events to the given ARM output event */
+#define CLEC_MRR_VAL(evt)			(CLEC_MRR_ESE_ENABLE | CLEC_MRR_IS_LVL | \
+						 ((CLEC_MRR_RTMAP_SYSTEM) << \
+						  CLEC_MRR_RTMAP_SHIFT) | \
+						 ((evt) << CLEC_MRR_EXT_EVTNUM_SHIFT))
 
 struct fwl_data infra_cbass0_fwls[] = {
 	{ "PSC0", 5, 1 },
@@ -136,6 +170,58 @@ static void setup_navss_nb(void)
 {
 	writel(NB_THREADMAP_BIT1, (uintptr_t)NAVSS0_NBSS_NB0_CFG_NB_THREADMAP);
 	writel(NB_THREADMAP_BIT2, (uintptr_t)NAVSS0_NBSS_NB1_CFG_NB_THREADMAP);
+}
+
+static void open_mpu_clec_firewalls(void)
+{
+	int ret = 0;
+	/*
+	 * The firewall regions are being configured for backward compatibility,
+	 * Future firmware revisions would configure the background firewalls
+	 * properly hence allow everyone from a foreground as well but keep it
+	 * unlocked for reconfigurability.
+	 */
+	u32 allow_all_perm = ((FWPRIVID_ALL << FWPRIVID_SHIFT) |
+			      FWPERM_NON_SECURE_PRIV_RWCD |
+			      FWPERM_NON_SECURE_USER_RWCD |
+			      FWPERM_SECURE_PRIV_RWCD |
+			      FWPERM_SECURE_USER_RWCD);
+
+	struct fwl_config clec_region = {
+		.data.name = "CLEC",
+		.data.region = 3,
+		.n_permission_regs = 3,
+		.control = FWCTRL_EN | FWCTRL_CACHE,
+		.permissions = {allow_all_perm, allow_all_perm, allow_all_perm},
+		.start_address = (0x78000000),
+		.end_address   = (0x7f000000)
+	};
+
+	/* Program the first port for CLEC region */
+	clec_region.data.fwl_id = 5140;
+
+	ret = configure_fwl_region(&clec_region);
+	if (ret)
+		printf("Failed to enable firewall region %u: %d\n",
+		       clec_region.data.fwl_id, ret);
+
+	/* Program the second port for CLEC region */
+	clec_region.data.fwl_id = 5141;
+
+	ret = configure_fwl_region(&clec_region);
+	if (ret)
+		printf("Failed to enable firewall region %u: %d\n",
+		       clec_region.data.fwl_id, ret);
+}
+
+static void program_mpu_clec_events(void)
+{
+	/* Route CLUSTER0 eventi -> CLUSTER1 eventi */
+	writel(CLEC_MRR_VAL(CLEC_ARM_COREPAC1_EVT),
+	       CLEC_MRR_REG(CLEC_ARM_COREPAC0_SLOT));
+	/* Route CLUSTER1 eventi -> CLUSTER0 eventi */
+	writel(CLEC_MRR_VAL(CLEC_ARM_COREPAC0_EVT),
+	       CLEC_MRR_REG(CLEC_ARM_COREPAC1_SLOT));
 }
 
 /* Execute and check results of BIST executed on MCU1_x and MCU4_O */
@@ -260,6 +346,9 @@ void k3_spl_init(void)
 		remove_fwl_configs(mcu_cbass0_fwls, ARRAY_SIZE(mcu_cbass0_fwls));
 		remove_fwl_configs(wkup_cbass0_fwls, ARRAY_SIZE(wkup_cbass0_fwls));
 		remove_fwl_configs(navss_cbass0_fwls, ARRAY_SIZE(navss_cbass0_fwls));
+
+		open_mpu_clec_firewalls();
+		program_mpu_clec_events();
 	}
 
 	writel(AUDIO_REFCLK1_DEFAULT, (uintptr_t)CTRL_MMR_CFG0_AUDIO_REFCLK1_CTRL);
@@ -277,6 +366,47 @@ void k3_spl_init(void)
 	/* Output DM Firmware version info */
 	if (IS_ENABLED(CONFIG_ARM64))
 		k3_dm_print_ver();
+}
+
+void lpm_process(void)
+{
+	int ret = 0;
+	struct ti_sci_handle *ti_sci = get_ti_sci_handle();
+	save_certificate();
+	ret = ti_sci->ops.lpm_ops.lpm_save_addr(ti_sci, (u32)mem_addr_lpm.context_save_addr, mem_addr_lpm.size);
+	if (ret)
+		pr_err("TIFS lpm save addr fail\n");
+}
+
+int extract_lpm_region(void)
+{
+    ofnode node;
+	u32 lpm_reg_addr, lpm_reg_size;
+
+	node = ofnode_path("/reserved-memory/lpm-memory");
+	if (!ofnode_valid(node)) {
+	        printf("lpm will not be functional\n");
+			return -ENODEV;
+	}
+
+	lpm_reg_addr = ofnode_get_addr(node);
+	if (lpm_reg_addr == FDT_ADDR_T_NONE) {
+		printf("Can't find a valid reserved node!\n");
+		return -ENODEV;
+    }
+
+	lpm_reg_size = ofnode_get_size(node);
+	if (lpm_reg_size == FDT_ADDR_T_NONE) {
+		printf("Can't find a valid reserved node!\n");
+		return -ENODEV;
+    }
+
+	mem_addr_lpm.context_save_addr = (u32 *)lpm_reg_addr;
+	mem_addr_lpm.atf_cert_addr =  (u32 *)((uintptr_t)mem_addr_lpm.context_save_addr + FW_IMAGE_SIZE);
+	mem_addr_lpm.optee_cert_addr = (u32 *)((uintptr_t)mem_addr_lpm.atf_cert_addr + FW_IMAGE_SIZE);
+	mem_addr_lpm.dm_save_addr = (u32 *)((uintptr_t)mem_addr_lpm.optee_cert_addr + (2*FW_IMAGE_SIZE));
+	mem_addr_lpm.size = lpm_reg_size;
+	return 0;
 }
 
 #define DDR_RET_VAL BIT(5)
@@ -331,6 +461,9 @@ void k3_mem_init(void)
 		}
 
 		if (board_is_resuming()) {
+			typedef void __noreturn (*image_entry_noargs_t)(void);
+			u32 loadaddr, size_int;
+			void *image_addr;
 			/* exit DDRs from retention */
 			for (ctrl = 0; ctrl < MAX_DDR_CONTROLLERS; ctrl++) {
 				k3_ddrss_lpddr4_exit_retention(devs[ctrl],
@@ -349,6 +482,26 @@ void k3_mem_init(void)
 				k3_ddrss_lpddr4_exit_low_power(devs[ctrl],
 							       &regs[ctrl]);
 			}
+			printf("Initialized %d DRAM controllers\n", ctrl);
+			ret = extract_lpm_region();
+			if(ret)
+				panic("Cannot find valid LPM address range..LPM resume failed \n");
+			image_addr = (void *)mem_addr_lpm.atf_cert_addr;
+			ret = rproc_load(1, (ulong)image_addr, 0x200);
+			if (ret)
+				panic("rproc failed to be initialized (%d)\n", ret);
+
+			image_addr = mem_addr_lpm.atf_cert_addr;
+			size_int = FW_IMAGE_SIZE;
+			ti_secure_image_replay_cert(&image_addr, &size_int);
+			image_addr = mem_addr_lpm.optee_cert_addr;
+			ti_secure_image_replay_cert(&image_addr, &size_int);
+			loadaddr = resume_to_dm_f();
+			printf("Starting ATF on ARM64 core...\n\n");
+			resume_rproc_f();
+
+			image_entry_noargs_t image_entry = (image_entry_noargs_t)loadaddr;
+			image_entry();
 		}
 		printf("Initialized %d DRAM controllers\n", ctrl);
 	}
